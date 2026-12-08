@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Audio Sync</string>
+    <string name="hce_service_desc">Enlace de sala local Audio Sync por NFC</string>
+</resources>

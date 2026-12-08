@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Audio Sync — Invitado Web</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="card header-card">
+      <div class="room-badge">AUDIO SYNC WEB</div>
+      <h1 id="roomTitle">Conectando a sala...</h1>
+      <div class="status-row">
+        <span id="connPill" class="pill pill-warn">Conectando</span>
+        <span id="clockPill" class="pill pill-muted">Reloj: pendiente</span>
+      </div>
+      <label class="name-field">
+        <span>Nombre de este dispositivo</span>
+        <input id="deviceNameInput" type="text" maxlength="28" value="Invitado Web" />
+      </label>
+    </header>
+
+    <section class="card audio-unlock-card" id="unlockCard">
+      <h2>Audio del navegador</h2>
+      <p id="unlockHint">Toca el botón para habilitar la salida de audio sincronizada en este navegador.</p>
+      <button id="unlockAudioBtn" class="btn btn-primary btn-large" type="button">
+        Tocar para Activar Audio
+      </button>
+    </section>
+
+    <section class="card track-card">
+      <div class="section-head">
+        <h2>Pista actual</h2>
+        <span id="trackStatusPill" class="pill pill-muted">Sin pista</span>
+      </div>
+      <p id="trackTitle" class="track-title">Esperando que el Host seleccione una canción...</p>
+      <p id="playbackStatus" class="muted-text">En pausa</p>
+      <div id="specialModeBanner" class="banner hidden"></div>
+    </section>
+
+    <section class="card offset-card">
+      <div class="section-head">
+        <h2>Ajuste fino de sincronía</h2>
+        <span id="offsetValueLabel" class="offset-value">0 ms</span>
+      </div>
+      <p class="muted-text">
+        Retrasa (+) o adelanta (-) este dispositivo en vivo si notas eco respecto al Host.
+      </p>
+      <div class="step-buttons">
+        <button class="btn btn-step" data-delta="-10" type="button">-10 ms</button>
+        <button class="btn btn-step" data-delta="-1" type="button">-1 ms</button>
+        <button class="btn btn-step" data-delta="1" type="button">+1 ms</button>
+        <button class="btn btn-step" data-delta="10" type="button">+10 ms</button>
+      </div>
+      <input
+        id="offsetSlider"
+        class="slider"
+        type="range"
+        min="-300"
+        max="300"
+        step="1"
+        value="0"
+        aria-label="Retraso en milisegundos"
+      />
+      <div class="slider-labels">
+        <span>-300 ms</span>
+        <button id="resetOffsetBtn" class="btn-link" type="button">Restablecer (0 ms)</button>
+        <span>+300 ms</span>
+      </div>
+    </section>
+
+    <section class="card roster-card">
+      <h2>Dispositivos en sala (<span id="peerCount">0</span>)</h2>
+      <ul id="peerList" class="peer-list"></ul>
+    </section>
+  </main>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
