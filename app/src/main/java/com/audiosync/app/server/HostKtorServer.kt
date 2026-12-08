@@ -36,6 +36,7 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.time.Duration
@@ -79,38 +80,41 @@ class HostKtorServer(
 
     fun start(preferredPort: Int = DEFAULT_PORT): Int {
         if (engine != null) return boundPort
-        val server = embeddedServer(CIO, host = "0.0.0.0", port = preferredPort) {
-            configureAudioSyncModule(
-                sessionManager = sessionManager,
-                trackProvider = trackProvider,
-                webAssetProvider = webAssetProvider,
-                chirpWavProvider = chirpWavProvider,
-                onProtocolEvent = onProtocolEvent
-            )
+        val candidates = if (preferredPort == 0) {
+            listOf(0)
+        } else {
+            (preferredPort..(preferredPort + 10)).toList() + 0
         }
-        server.start(wait = false)
-        engine = server
-        val connector = (server as? CIOApplicationEngine)
-        boundPort = preferredPort
-        runCatching {
-            val resolved = server.environment.connectors.firstOrNull()?.port
-            if (resolved != null && resolved > 0) {
-                boundPort = resolved
-            }
-        }
-        if (connector != null && preferredPort == 0) {
-            // Query actual bound port asynchronously if ephemeral 0 was requested
-            runCatching {
-                val method = server::class.java.methods.firstOrNull { it.name == "resolvedConnectors" }
-                @Suppress("UNCHECKED_CAST")
-                val connectors = method?.invoke(server) as? List<Any>
-                val portProp = connectors?.firstOrNull()?.let { c ->
-                    c::class.java.methods.firstOrNull { it.name == "getPort" }?.invoke(c) as? Int
+        var lastError: Throwable? = null
+        for (portCandidate in candidates) {
+            val attempt = runCatching {
+                val server = embeddedServer(CIO, host = "0.0.0.0", port = portCandidate) {
+                    configureAudioSyncModule(
+                        sessionManager = sessionManager,
+                        trackProvider = trackProvider,
+                        webAssetProvider = webAssetProvider,
+                        chirpWavProvider = chirpWavProvider,
+                        onProtocolEvent = onProtocolEvent
+                    )
                 }
-                if (portProp != null && portProp > 0) boundPort = portProp
+                server.start(wait = false)
+                val actualPort = runCatching {
+                    runBlocking {
+                        (server as? CIOApplicationEngine)?.resolvedConnectors()?.firstOrNull()?.port
+                    }
+                }.getOrNull() ?: portCandidate
+                server to actualPort
+            }
+            if (attempt.isSuccess) {
+                val (server, actualPort) = attempt.getOrThrow()
+                engine = server
+                boundPort = actualPort
+                return boundPort
+            } else {
+                lastError = attempt.exceptionOrNull()
             }
         }
-        return boundPort
+        throw IllegalStateException("No se pudo iniciar el servidor local: ${lastError?.message}", lastError)
     }
 
     fun stop() {

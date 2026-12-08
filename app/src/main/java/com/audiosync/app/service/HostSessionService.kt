@@ -71,6 +71,10 @@ class HostSessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopForegroundService()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_FROM_NOTIFICATION -> {
                 _mediaEvents.tryEmit(MediaControlEvent.StopSession)
                 stopForegroundService()
                 return START_NOT_STICKY
@@ -121,8 +125,7 @@ class HostSessionService : Service() {
     private fun startAsForeground() {
         val notification = buildNotification()
         val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
             0
         }
@@ -188,7 +191,7 @@ class HostSessionService : Service() {
         )
 
         val stopIntent = Intent(this, HostSessionService::class.java).apply {
-            action = ACTION_STOP
+            action = ACTION_STOP_FROM_NOTIFICATION
         }
         val stopPending = PendingIntent.getService(
             this,
@@ -259,6 +262,7 @@ class HostSessionService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.audiosync.app.action.START_HOST"
         const val ACTION_STOP = "com.audiosync.app.action.STOP_HOST"
+        const val ACTION_STOP_FROM_NOTIFICATION = "com.audiosync.app.action.STOP_HOST_FROM_NOTIFICATION"
         const val ACTION_TOGGLE_PLAYBACK = "com.audiosync.app.action.TOGGLE_PLAYBACK"
         const val EXTRA_ROOM_NAME = "extra_room_name"
         const val EXTRA_PEER_COUNT = "extra_peer_count"

@@ -53,7 +53,7 @@
         <service
             android:name=".service.HostSessionService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback|connectedDevice" />
+            android:foregroundServiceType="mediaPlayback" />
 
         <service
             android:name=".nfc.NdefHceService"

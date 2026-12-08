@@ -1,6 +1,7 @@
 package com.audiosync.app.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -53,6 +54,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -115,6 +118,7 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
     private var clientWsJob: Job? = null
     private var activeClientWs: WebSocketSession? = null
     private var hostObserverJob: Job? = null
+    private val sessionTransitionMutex = Mutex()
 
     private val _uiState = MutableStateFlow(AudioSyncUiState())
     val uiState: StateFlow<AudioSyncUiState> = _uiState.asStateFlow()
@@ -140,66 +144,92 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun startHostSession(roomName: String) {
-        val ip = NetworkAddressResolver.findLocalIpv4Address()
-        if (ip == null) {
-            _uiState.update {
-                it.copy(
-                    localIp = null,
-                    networkError = "No hay red Wi-Fi ni Hotspot activo. Activa uno antes de abrir la sala."
+    fun startHostSession(
+        roomName: String,
+        ipResolver: () -> String? = { NetworkAddressResolver.findLocalIpv4Address() }
+    ) {
+        viewModelScope.launch {
+            sessionTransitionMutex.withLock {
+                val ip = withContext(Dispatchers.IO) { ipResolver() }
+                if (ip == null) {
+                    _uiState.update {
+                        it.copy(
+                            localIp = null,
+                            networkError = "No hay red Wi-Fi ni Hotspot activo. Activa uno antes de abrir la sala."
+                        )
+                    }
+                    return@withLock
+                }
+
+                tearDownSessionsLocked(stopHostService = false)
+
+                val token = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+                val manager = HostSessionManager(
+                    sessionToken = token,
+                    roomName = roomName,
+                    clockMs = { SystemClock.elapsedRealtimeNanos() / 1_000_000.0 },
+                    loadSavedOffsetMs = { id -> offsetRepository.getSavedOffset(id) },
+                    saveOffsetMs = { id, off -> offsetRepository.saveOffset(id, off) }
                 )
+
+                val trackProvider = object : TrackContentProvider {
+                    override fun getTrackMeta(trackId: String): TrackMeta? = hostTrackFiles[trackId]?.first
+                    override fun openTrackFile(trackId: String): File? = hostTrackFiles[trackId]?.second
+                }
+                val server = HostKtorServer(
+                    sessionManager = manager,
+                    trackProvider = trackProvider,
+                    webAssetProvider = AndroidWebAssetProvider(appContext)
+                )
+
+                val startResult = withContext(Dispatchers.IO) {
+                    runCatching { server.start(HostKtorServer.DEFAULT_PORT) }
+                }
+                if (startResult.isFailure) {
+                    runCatching { server.stop() }
+                    _uiState.update {
+                        it.copy(
+                            mode = AppScreenMode.HOME,
+                            networkError = startResult.exceptionOrNull()?.message
+                                ?: "No se pudo abrir el servidor local en este dispositivo."
+                        )
+                    }
+                    return@withLock
+                }
+
+                val port = startResult.getOrThrow()
+                val joinInfo = SessionJoinInfo(hostIp = ip, port = port, token = token, roomName = roomName)
+
+                hostSessionManager = manager
+                hostKtorServer = server
+                hostCalibrator = HostAcousticCalibrator(manager, clockEngine, playbackEngine)
+                clockEngine.reset() // Host clockOffsetMs = 0
+
+                ActiveSessionUriHolder.currentJoinUri = joinInfo.toJoinUri()
+                runCatching { roomDiscovery.advertiseRoom(joinInfo) }
+                runCatching {
+                    ContextCompat.startForegroundService(
+                        appContext,
+                        HostSessionService.startIntent(appContext, roomName, 0)
+                    )
+                }
+
+                _uiState.update {
+                    it.copy(
+                        mode = AppScreenMode.HOST_ROOM,
+                        localIp = ip,
+                        networkError = null,
+                        joinInfo = joinInfo,
+                        peers = emptyList(),
+                        currentTrack = null,
+                        trackError = null,
+                        calibrationOutcomes = emptyList(),
+                        calibrationError = null
+                    )
+                }
+                observeHostManager(manager)
             }
-            return
         }
-
-        stopAllSessions()
-        val token = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
-        val manager = HostSessionManager(
-            sessionToken = token,
-            roomName = roomName,
-            clockMs = { SystemClock.elapsedRealtimeNanos() / 1_000_000.0 },
-            loadSavedOffsetMs = { id -> offsetRepository.getSavedOffset(id) },
-            saveOffsetMs = { id, off -> offsetRepository.saveOffset(id, off) }
-        )
-
-        val trackProvider = object : TrackContentProvider {
-            override fun getTrackMeta(trackId: String): TrackMeta? = hostTrackFiles[trackId]?.first
-            override fun openTrackFile(trackId: String): File? = hostTrackFiles[trackId]?.second
-        }
-        val server = HostKtorServer(
-            sessionManager = manager,
-            trackProvider = trackProvider,
-            webAssetProvider = AndroidWebAssetProvider(appContext)
-        )
-        val port = server.start(HostKtorServer.DEFAULT_PORT)
-        val joinInfo = SessionJoinInfo(hostIp = ip, port = port, token = token, roomName = roomName)
-
-        hostSessionManager = manager
-        hostKtorServer = server
-        hostCalibrator = HostAcousticCalibrator(manager, clockEngine, playbackEngine)
-        clockEngine.reset() // Host clockOffsetMs = 0
-
-        ActiveSessionUriHolder.currentJoinUri = joinInfo.toJoinUri()
-        roomDiscovery.advertiseRoom(joinInfo)
-        ContextCompat.startForegroundService(
-            appContext,
-            HostSessionService.startIntent(appContext, roomName, 0)
-        )
-
-        _uiState.update {
-            it.copy(
-                mode = AppScreenMode.HOST_ROOM,
-                localIp = ip,
-                networkError = null,
-                joinInfo = joinInfo,
-                peers = emptyList(),
-                currentTrack = null,
-                trackError = null,
-                calibrationOutcomes = emptyList(),
-                calibrationError = null
-            )
-        }
-        observeHostManager(manager)
     }
 
     fun openClientJoinScreen() {
@@ -579,27 +609,43 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopAllSessions() {
+        viewModelScope.launch {
+            sessionTransitionMutex.withLock {
+                tearDownSessionsLocked(stopHostService = true)
+            }
+        }
+    }
+
+    private suspend fun tearDownSessionsLocked(stopHostService: Boolean) {
         hostObserverJob?.cancel()
         hostObserverJob = null
         clientWsJob?.cancel()
         clientWsJob = null
         ActiveSessionUriHolder.currentJoinUri = null
-        roomDiscovery.stopAdvertising()
-        roomDiscovery.stopDiscovery()
+        runCatching { roomDiscovery.stopAdvertising() }
+        runCatching { roomDiscovery.stopDiscovery() }
         playbackEngine.pause()
         playbackEngine.setTestPulseMode(false)
 
         val oldManager = hostSessionManager
         hostSessionManager = null
         hostCalibrator = null
-        viewModelScope.launch {
-            runCatching { activeClientWs?.close() }
-            activeClientWs = null
-            oldManager?.closeSession()
-        }
-        hostKtorServer?.stop()
+        val oldWs = activeClientWs
+        activeClientWs = null
+        val oldServer = hostKtorServer
         hostKtorServer = null
-        appContext.startService(HostSessionService.stopIntent(appContext))
+
+        withContext(Dispatchers.IO) {
+            runCatching { oldWs?.close() }
+            runCatching { oldManager?.closeSession() }
+            runCatching { oldServer?.stop() }
+        }
+
+        if (stopHostService && HostSessionService.activeState.value) {
+            runCatching {
+                appContext.stopService(Intent(appContext, HostSessionService::class.java))
+            }
+        }
 
         _uiState.update {
             it.copy(
@@ -712,7 +758,16 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
-        stopAllSessions()
+        ActiveSessionUriHolder.currentJoinUri = null
+        runCatching { roomDiscovery.stopAdvertising() }
+        runCatching { roomDiscovery.stopDiscovery() }
+        runCatching { hostKtorServer?.stop() }
+        hostKtorServer = null
+        if (HostSessionService.activeState.value) {
+            runCatching {
+                appContext.stopService(Intent(appContext, HostSessionService::class.java))
+            }
+        }
         playbackEngine.release()
         httpClient.close()
         super.onCleared()
