@@ -65,11 +65,18 @@ class SyncPlaybackEngine(
     @Volatile
     private var streamFramesBasePosMs: Long = 0L
 
+    @Volatile
+    private var isHostRole: Boolean = false
+
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
     private val _positionMs = MutableStateFlow(0L)
     val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
+
+    fun setHostRole(isHost: Boolean) {
+        isHostRole = isHost
+    }
 
     fun setTrackFile(file: File?) {
         activeFile = file
@@ -121,9 +128,11 @@ class SyncPlaybackEngine(
         if (testPulseEnabled) return
 
         stopPlaybackJobs()
+        driftController.resetSession()
         anchorHostTimeMs = targetHostTimeMs
         anchorTrackPosMs = trackPositionMs
         _positionMs.value = trackPositionMs
+        _isPlaying.value = true
 
         playbackJob = scope.launch(Dispatchers.IO) {
             val effectiveTargetHostMs = targetHostTimeMs + offsetMs
@@ -131,16 +140,17 @@ class SyncPlaybackEngine(
             val nowLocalMs = clockEngine.localNowMs().toLong()
             val waitMs = targetLocalMs - nowLocalMs
             val startTrackPosMs = if (waitMs >= 0L) {
-                if (waitMs > 0L) delay(waitMs)
                 trackPositionMs
             } else {
                 trackPositionMs + (-waitMs)
             }
 
             if (!isActive) return@launch
-            _isPlaying.value = true
-            startDriftMonitor()
-            decodeAndStreamFile(targetFile, startTrackPosMs)
+            decodeAndStreamFile(
+                file = targetFile,
+                startPosMs = startTrackPosMs,
+                targetLocalStartMs = if (waitMs >= 0L) targetLocalMs else nowLocalMs
+            )
         }
     }
 
@@ -216,7 +226,7 @@ class SyncPlaybackEngine(
         scope.cancel()
     }
 
-    private fun startDriftMonitor() {
+    private fun startDriftMonitor(playStartedLocalMs: Long) {
         driftJob?.cancel()
         driftJob = scope.launch {
             while (isActive && _isPlaying.value) {
@@ -225,8 +235,17 @@ class SyncPlaybackEngine(
                 val expectedPosMs = anchorTrackPosMs + ((clockEngine.hostNowMs() - manualOffsetMs) - anchorHostTimeMs)
                 val actualPosMs = estimatedTrackPosMs()
                 _positionMs.value = actualPosMs.coerceAtLeast(0L)
+                val elapsedSincePlayMs = (clockEngine.localNowMs().toLong() - playStartedLocalMs).coerceAtLeast(0L)
 
-                when (val action = driftController.evaluateDrift(expectedPosMs, actualPosMs, currentRate)) {
+                when (
+                    val action = driftController.evaluateSessionDrift(
+                        expectedPosMs = expectedPosMs,
+                        actualPosMs = actualPosMs,
+                        currentRate = currentRate,
+                        elapsedSincePlayMs = elapsedSincePlayMs,
+                        allowHardSeek = !isHostRole
+                    )
+                ) {
                     is DriftAction.NoChange -> Unit
                     is DriftAction.AdjustRate -> applyPlaybackRate(action.playbackRate)
                     is DriftAction.HardSeek -> {
@@ -250,7 +269,12 @@ class SyncPlaybackEngine(
         val track = audioTrack ?: return _positionMs.value
         val ts = AudioTimestamp()
         val hasTs = runCatching { track.getTimestamp(ts) }.getOrDefault(false)
-        val frames = if (hasTs) ts.framePosition else runCatching { track.playbackHeadPosition.toLong() }.getOrDefault(0L)
+        val rawFrames = if (hasTs && ts.framePosition > 0L) {
+            ts.framePosition
+        } else {
+            runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+        }
+        val frames = rawFrames.coerceAtLeast(0L)
         return streamFramesBasePosMs + (frames * 1000L / activeSampleRateHz.coerceAtLeast(8000))
     }
 
@@ -281,7 +305,11 @@ class SyncPlaybackEngine(
         currentRate = 1.0f
     }
 
-    private fun decodeAndStreamFile(file: File, startPosMs: Long) {
+    private suspend fun decodeAndStreamFile(
+        file: File,
+        startPosMs: Long,
+        targetLocalStartMs: Long
+    ) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -304,39 +332,10 @@ class SyncPlaybackEngine(
                 extractor.seekTo(startPosMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
-            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var currentSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var currentChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
-            activeSampleRateHz = sampleRate
-            streamFramesBasePosMs = startPosMs
-
-            val channelMask = if (channels == 1) {
-                AudioFormat.CHANNEL_OUT_MONO
-            } else {
-                AudioFormat.CHANNEL_OUT_STEREO
-            }
-            val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(channelMask)
-                        .build()
-                )
-                .setBufferSizeInBytes(maxOf(minBuf * 2, sampleRate / 5 * channels * 2))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-
-            audioTrack = track
-            track.setVolume(if (soloMuted) 0f else 1f)
-            track.play()
+            activeSampleRateHz = currentSampleRate
 
             codec = MediaCodec.createDecoderByType(mime).apply {
                 configure(format, null, null, 0)
@@ -346,8 +345,70 @@ class SyncPlaybackEngine(
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
-            val fadeSamplesTarget = (sampleRate * channels * 0.01).toInt()
+            val fadeSamplesTarget = (currentSampleRate * currentChannels * 0.01).toInt()
             var fadedSamples = 0
+            val prewarmQueue = ArrayDeque<ByteArray>()
+            var activeTrack: AudioTrack? = null
+            var playbackStarted = false
+            var firstAlignedAssigned = false
+
+            fun buildConfiguredTrack(sampleRate: Int, channels: Int): AudioTrack {
+                val channelMask = if (channels == 1) {
+                    AudioFormat.CHANNEL_OUT_MONO
+                } else {
+                    AudioFormat.CHANNEL_OUT_STEREO
+                }
+                val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+                return AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, sampleRate / 5 * channels * 2))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }
+
+            suspend fun startTrackAtTargetIfNeeded(firstFramePosMs: Long) {
+                if (playbackStarted) return
+                val track = activeTrack ?: buildConfiguredTrack(currentSampleRate, currentChannels).also {
+                    activeTrack = it
+                    audioTrack = it
+                    it.setVolume(if (soloMuted) 0f else 1f)
+                }
+                val remainingMs = targetLocalStartMs - clockEngine.localNowMs().toLong()
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                }
+                if (!_isPlaying.value) return
+                streamFramesBasePosMs = firstFramePosMs
+                track.play()
+                playbackStarted = true
+                startDriftMonitor(clockEngine.localNowMs().toLong())
+            }
+
+            fun writePcmChunk(track: AudioTrack, pcmBytes: ByteArray) {
+                if (fadedSamples < fadeSamplesTarget) {
+                    applyLinearFadeIn(pcmBytes, fadedSamples, fadeSamplesTarget)
+                    fadedSamples += pcmBytes.size / 2
+                }
+                var written = 0
+                while (written < pcmBytes.size && _isPlaying.value) {
+                    val chunk = min(pcmBytes.size - written, 4096)
+                    val res = track.write(pcmBytes, written, chunk)
+                    if (res <= 0) break
+                    written += res
+                }
+            }
 
             while (!outputDone && _isPlaying.value) {
                 if (!inputDone) {
@@ -366,30 +427,96 @@ class SyncPlaybackEngine(
                 }
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
-                if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0) {
-                        val pcmBytes = ByteArray(bufferInfo.size)
-                        outBuf.position(bufferInfo.offset)
-                        outBuf.get(pcmBytes)
-
-                        // Micro-fade 10ms on initial start/seek to avoid click
-                        if (fadedSamples < fadeSamplesTarget) {
-                            applyLinearFadeIn(pcmBytes, fadedSamples, fadeSamplesTarget)
-                            fadedSamples += pcmBytes.size / 2
-                        }
-
-                        var written = 0
-                        while (written < pcmBytes.size && _isPlaying.value) {
-                            val chunk = min(pcmBytes.size - written, 4096)
-                            val res = track.write(pcmBytes, written, chunk)
-                            if (res <= 0) break
-                            written += res
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        val newRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        val newChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        if (newRate != currentSampleRate || newChannels != currentChannels) {
+                            currentSampleRate = newRate
+                            currentChannels = newChannels
+                            activeSampleRateHz = newRate
+                            if (playbackStarted) {
+                                streamFramesBasePosMs = estimatedTrackPosMs()
+                                activeTrack?.let { old ->
+                                    runCatching {
+                                        old.pause()
+                                        old.flush()
+                                        old.stop()
+                                        old.release()
+                                    }
+                                }
+                                activeTrack = buildConfiguredTrack(currentSampleRate, currentChannels).also {
+                                    audioTrack = it
+                                    it.setVolume(if (soloMuted) 0f else 1f)
+                                    it.play()
+                                }
+                            } else {
+                                activeTrack?.let { old -> runCatching { old.release() } }
+                                activeTrack = null
+                                audioTrack = null
+                            }
                         }
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        outputDone = true
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && bufferInfo.size > 0) {
+                            val rawPcm = ByteArray(bufferInfo.size)
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.get(rawPcm)
+
+                            val bufPosMs = (bufferInfo.presentationTimeUs / 1000L).coerceAtLeast(0L)
+                            val (alignedPcm, alignedPosMs) = if (!firstAlignedAssigned) {
+                                PlaybackAlignmentHelper.trimPcmBufferToStart(
+                                    pcmBytes = rawPcm,
+                                    bufferStartPosMs = bufPosMs,
+                                    targetStartPosMs = startPosMs,
+                                    sampleRateHz = currentSampleRate,
+                                    channels = currentChannels
+                                )
+                            } else {
+                                rawPcm to bufPosMs
+                            }
+
+                            if (alignedPcm.isNotEmpty()) {
+                                if (!firstAlignedAssigned) {
+                                    firstAlignedAssigned = true
+                                    streamFramesBasePosMs = alignedPosMs
+                                }
+                                if (!playbackStarted) {
+                                    prewarmQueue.addLast(alignedPcm)
+                                    val nowLocal = clockEngine.localNowMs().toLong()
+                                    if (prewarmQueue.size >= 2 || nowLocal >= targetLocalStartMs - 15L) {
+                                        startTrackAtTargetIfNeeded(streamFramesBasePosMs)
+                                        val track = activeTrack
+                                        if (track != null && playbackStarted) {
+                                            while (prewarmQueue.isNotEmpty() && _isPlaying.value) {
+                                                writePcmChunk(track, prewarmQueue.removeFirst())
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val track = activeTrack
+                                    if (track != null) {
+                                        writePcmChunk(track, alignedPcm)
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (!playbackStarted && prewarmQueue.isNotEmpty() && _isPlaying.value) {
+                startTrackAtTargetIfNeeded(streamFramesBasePosMs)
+                val track = activeTrack
+                if (track != null && playbackStarted) {
+                    while (prewarmQueue.isNotEmpty() && _isPlaying.value) {
+                        writePcmChunk(track, prewarmQueue.removeFirst())
                     }
                 }
             }
@@ -450,5 +577,40 @@ class SyncPlaybackEngine(
                 track.release()
             }
         }
+    }
+}
+
+internal object PlaybackAlignmentHelper {
+    /**
+     * Descarta muestras PCM anteriores a [targetStartPosMs] tras un seek por sync frame
+     * y devuelve el buffer recortado junto con la posición exacta de su primera muestra.
+     */
+    fun trimPcmBufferToStart(
+        pcmBytes: ByteArray,
+        bufferStartPosMs: Long,
+        targetStartPosMs: Long,
+        sampleRateHz: Int,
+        channels: Int
+    ): Pair<ByteArray, Long> {
+        if (pcmBytes.isEmpty() || targetStartPosMs <= bufferStartPosMs) {
+            return pcmBytes to bufferStartPosMs
+        }
+        val bytesPerFrame = (channels.coerceAtLeast(1)) * 2
+        val totalFrames = pcmBytes.size / bytesPerFrame
+        if (totalFrames <= 0) return ByteArray(0) to bufferStartPosMs
+
+        val safeRate = sampleRateHz.coerceAtLeast(8000)
+        val skipMs = targetStartPosMs - bufferStartPosMs
+        val skipFrames = ((skipMs * safeRate) / 1000L).toInt()
+        if (skipFrames >= totalFrames) {
+            return ByteArray(0) to targetStartPosMs
+        }
+        if (skipFrames <= 0) {
+            return pcmBytes to bufferStartPosMs
+        }
+        val offsetBytes = skipFrames * bytesPerFrame
+        val trimmed = pcmBytes.copyOfRange(offsetBytes, pcmBytes.size)
+        val exactPosMs = bufferStartPosMs + (skipFrames * 1000L / safeRate)
+        return trimmed to exactPosMs
     }
 }

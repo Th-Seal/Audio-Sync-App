@@ -18,8 +18,60 @@ class DriftCorrectionController(
     private val deadbandMs: Long = 3L,
     private val smoothThresholdMs: Long = 20L,
     private val slowRate: Float = 0.985f,
-    private val fastRate: Float = 1.015f
+    private val fastRate: Float = 1.015f,
+    private val startupGraceMs: Long = 800L,
+    private val hardSeekConfirmations: Int = 2
 ) {
+    private var consecutiveHardDriftCount: Int = 0
+
+    fun resetSession() {
+        consecutiveHardDriftCount = 0
+    }
+
+    /**
+     * Evalúa deriva con ventana de estabilización inicial, confirmación sostenida
+     * antes de emitir HardSeek y protección para que el Host maestro no se auto-corte.
+     */
+    fun evaluateSessionDrift(
+        expectedPosMs: Long,
+        actualPosMs: Long,
+        currentRate: Float = 1.0f,
+        elapsedSincePlayMs: Long,
+        allowHardSeek: Boolean = true
+    ): DriftAction {
+        if (elapsedSincePlayMs < startupGraceMs) {
+            consecutiveHardDriftCount = 0
+            return DriftAction.NoChange
+        }
+        return when (val raw = evaluateDrift(expectedPosMs, actualPosMs, currentRate)) {
+            is DriftAction.HardSeek -> {
+                val targetRate = if (expectedPosMs >= actualPosMs) fastRate else slowRate
+                if (!allowHardSeek) {
+                    consecutiveHardDriftCount = 0
+                    if (abs(currentRate - targetRate) > 0.0005f) {
+                        DriftAction.AdjustRate(targetRate)
+                    } else {
+                        DriftAction.NoChange
+                    }
+                } else {
+                    consecutiveHardDriftCount++
+                    if (consecutiveHardDriftCount >= hardSeekConfirmations) {
+                        consecutiveHardDriftCount = 0
+                        raw
+                    } else if (abs(currentRate - targetRate) > 0.0005f) {
+                        DriftAction.AdjustRate(targetRate)
+                    } else {
+                        DriftAction.NoChange
+                    }
+                }
+            }
+            else -> {
+                consecutiveHardDriftCount = 0
+                raw
+            }
+        }
+    }
+
     fun evaluateDrift(
         expectedPosMs: Long,
         actualPosMs: Long,

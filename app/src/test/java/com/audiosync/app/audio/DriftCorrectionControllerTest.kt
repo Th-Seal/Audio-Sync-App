@@ -41,4 +41,62 @@ class DriftCorrectionControllerTest {
         assertTrue(jump is DriftAction.HardSeek)
         assertEquals(3920L, (jump as DriftAction.HardSeek).targetPosMs)
     }
+
+    @Test
+    fun `session drift suppresses adjustments during startup grace window`() {
+        controller.resetSession()
+        val action = controller.evaluateSessionDrift(
+            expectedPosMs = 250L,
+            actualPosMs = 120L,
+            currentRate = 1.0f,
+            elapsedSincePlayMs = 300L,
+            allowHardSeek = true
+        )
+        assertEquals(DriftAction.NoChange, action)
+    }
+
+    @Test
+    fun `host session never triggers destructive hard seek and nudges rate instead`() {
+        controller.resetSession()
+        val first = controller.evaluateSessionDrift(
+            expectedPosMs = 2000L,
+            actualPosMs = 1900L,
+            currentRate = 1.0f,
+            elapsedSincePlayMs = 1500L,
+            allowHardSeek = false
+        )
+        assertEquals(DriftAction.AdjustRate(1.015f), first)
+
+        val second = controller.evaluateSessionDrift(
+            expectedPosMs = 2250L,
+            actualPosMs = 2150L,
+            currentRate = 1.015f,
+            elapsedSincePlayMs = 1750L,
+            allowHardSeek = false
+        )
+        assertEquals(DriftAction.NoChange, second)
+    }
+
+    @Test
+    fun `client session requires sustained drift confirmations before hard seek`() {
+        controller.resetSession()
+        val first = controller.evaluateSessionDrift(
+            expectedPosMs = 2000L,
+            actualPosMs = 1900L,
+            currentRate = 1.0f,
+            elapsedSincePlayMs = 1200L,
+            allowHardSeek = true
+        )
+        assertEquals(DriftAction.AdjustRate(1.015f), first)
+
+        val second = controller.evaluateSessionDrift(
+            expectedPosMs = 2250L,
+            actualPosMs = 2150L,
+            currentRate = 1.015f,
+            elapsedSincePlayMs = 1450L,
+            allowHardSeek = true
+        )
+        assertTrue(second is DriftAction.HardSeek)
+        assertEquals(2250L, (second as DriftAction.HardSeek).targetPosMs)
+    }
 }

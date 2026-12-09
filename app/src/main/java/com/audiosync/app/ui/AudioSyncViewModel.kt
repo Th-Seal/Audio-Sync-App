@@ -204,6 +204,7 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
                 hostKtorServer = server
                 hostCalibrator = HostAcousticCalibrator(manager, clockEngine, playbackEngine)
                 clockEngine.reset() // Host clockOffsetMs = 0
+                playbackEngine.setHostRole(true)
 
                 ActiveSessionUriHolder.currentJoinUri = joinInfo.toJoinUri()
                 runCatching { roomDiscovery.advertiseRoom(joinInfo) }
@@ -256,6 +257,7 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
         roomDiscovery.stopDiscovery()
         clientWsJob?.cancel()
         clockEngine.reset()
+        playbackEngine.setHostRole(false)
 
         _uiState.update {
             it.copy(
