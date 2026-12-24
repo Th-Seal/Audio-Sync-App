@@ -36,7 +36,14 @@ class ProtocolSerializationTest {
             ),
             ProtocolMessage.OffsetUpdate(deviceId = "dev-1", offsetMs = -20, source = "manual"),
             ProtocolMessage.SoloCompareCommand(targetDeviceId = "dev-1"),
-            ProtocolMessage.TestPulseModeCommand(enabled = true, startHostTimeMs = 70_000L, intervalMs = 1000L)
+            ProtocolMessage.TestPulseModeCommand(enabled = true, startHostTimeMs = 70_000L, intervalMs = 1000L),
+            ProtocolMessage.StreamModeState(
+                mode = "CHUNKED_STREAM",
+                androidOnly = true,
+                config = LiveStreamAudioConfig(sourceAppName = "Spotify")
+            ),
+            ProtocolMessage.StartLiveStream(LiveStreamAudioConfig(targetBufferMs = 200)),
+            ProtocolMessage.StopLiveStream("Fin de prueba")
         )
 
         for (original in messages) {

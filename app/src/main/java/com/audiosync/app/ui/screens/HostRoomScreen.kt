@@ -39,12 +39,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.FilterChip
+import com.audiosync.app.audio.CapturableApp
+import com.audiosync.app.audio.CaptureAppDiscovery
+import com.audiosync.app.audio.CaptureSignalState
 import com.audiosync.app.discovery.QrCodeCodec
 import com.audiosync.app.nfc.NfcAvailability
 import com.audiosync.app.protocol.ClientType
 import com.audiosync.app.protocol.PeerState
 import com.audiosync.app.protocol.SessionJoinInfo
 import com.audiosync.app.protocol.TrackMeta
+import com.audiosync.app.transport.TransportKind
 
 @Composable
 fun HostRoomScreen(
@@ -61,7 +66,17 @@ fun HostRoomScreen(
     onKickPeer: (String) -> Unit,
     onCloseSession: () -> Unit,
     mixerContent: @Composable () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hostTransportMode: TransportKind = TransportKind.PREBUFFERED_FILE,
+    capturableApps: List<CapturableApp> = listOf(CaptureAppDiscovery.ALL_MEDIA_OPTION),
+    selectedCaptureApp: CapturableApp = CaptureAppDiscovery.ALL_MEDIA_OPTION,
+    isLiveStreaming: Boolean = false,
+    liveCaptureSignalState: CaptureSignalState = CaptureSignalState.IDLE_PAUSED,
+    liveStreamError: String? = null,
+    onSelectTransportMode: (TransportKind) -> Unit = {},
+    onSelectCaptureApp: (CapturableApp) -> Unit = {},
+    onStartLiveStream: () -> Unit = {},
+    onStopLiveStream: () -> Unit = {}
 ) {
     val qrBitmap: Bitmap = remember(joinInfo) {
         QrCodeCodec.encodeToBitmap(joinInfo.toJoinUri(), sizePx = 360)
@@ -157,7 +172,102 @@ fun HostRoomScreen(
             }
         }
 
+        // Mode Selector (Local File vs Live Streaming)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = hostTransportMode == TransportKind.PREBUFFERED_FILE,
+                onClick = { onSelectTransportMode(TransportKind.PREBUFFERED_FILE) },
+                label = { Text("Archivo Local") },
+                modifier = Modifier.testTag("mode_local_file_chip")
+            )
+            FilterChip(
+                selected = hostTransportMode == TransportKind.CHUNKED_STREAM,
+                onClick = { onSelectTransportMode(TransportKind.CHUNKED_STREAM) },
+                label = { Text("Streaming en vivo (Android)") },
+                modifier = Modifier.testTag("mode_live_stream_chip")
+            )
+        }
+
+        if (hostTransportMode == TransportKind.CHUNKED_STREAM) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("live_stream_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Streaming en vivo (Opus • Solo Android)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Captura el audio de Spotify, YT Music u otra app. El altavoz del Host suena en T=0 sin retraso; usa audífonos o adaptador en el Host si quieres evitar eco en la misma habitación.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("host_echo_guidance_text")
+                    )
+
+                    Text(
+                        text = "Fuente de captura",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        capturableApps.forEach { app ->
+                            FilterChip(
+                                selected = selectedCaptureApp.packageName == app.packageName,
+                                onClick = { onSelectCaptureApp(app) },
+                                enabled = !isLiveStreaming,
+                                label = { Text(app.displayName) }
+                            )
+                        }
+                    }
+
+                    val signalLabel = when (liveCaptureSignalState) {
+                        CaptureSignalState.ACTIVE -> "Transmitiendo audio en vivo (Opus 48 kHz)"
+                        CaptureSignalState.IDLE_PAUSED -> "Esperando audio (pon play en Spotify o YT Music)"
+                        CaptureSignalState.BLOCKED_OR_MUTED ->
+                            "Audio detectado en el sistema pero la captura recibe silencio (verifica volumen o si la app bloquea captura)"
+                    }
+                    if (isLiveStreaming) {
+                        Text(
+                            text = signalLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (liveCaptureSignalState == CaptureSignalState.BLOCKED_OR_MUTED) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.testTag("live_signal_status_text")
+                        )
+                    }
+                    if (!liveStreamError.isNullOrBlank()) {
+                        Text(
+                            text = liveStreamError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    Button(
+                        onClick = if (isLiveStreaming) onStopLiveStream else onStartLiveStream,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("toggle_live_stream_button")
+                    ) {
+                        Text(if (isLiveStreaming) "Detener Streaming" else "Iniciar Streaming en vivo")
+                    }
+                }
+            }
+        }
+
         // Local Audio & Playback Control Card
+        if (hostTransportMode == TransportKind.PREBUFFERED_FILE) {
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier.padding(14.dp),
@@ -214,6 +324,7 @@ fun HostRoomScreen(
                     }
                 }
             }
+        }
         }
 
         // Acoustic auto-sync & manual mixer panel injected from Group 5

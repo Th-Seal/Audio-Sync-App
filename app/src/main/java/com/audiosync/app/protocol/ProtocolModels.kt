@@ -153,6 +153,16 @@ data class DeviceCalibrationOutcome(
 )
 
 @Serializable
+data class LiveStreamAudioConfig(
+    val codec: String = "OPUS",
+    val sampleRateHz: Int = 48_000,
+    val channels: Int = 2,
+    val frameDurationMs: Int = 20,
+    val targetBufferMs: Int = 180,
+    val sourceAppName: String = "Todo el audio multimedia"
+)
+
+@Serializable
 sealed interface ProtocolMessage {
 
     @Serializable
@@ -173,7 +183,9 @@ sealed interface ProtocolMessage {
         val currentTrack: TrackMeta? = null,
         val peers: List<PeerState> = emptyList(),
         val activeSoloDeviceId: String? = null,
-        val testPulseEnabled: Boolean = false
+        val testPulseEnabled: Boolean = false,
+        val liveStreamActive: Boolean = false,
+        val liveStreamConfig: LiveStreamAudioConfig? = null
     ) : ProtocolMessage
 
     @Serializable
@@ -293,5 +305,25 @@ sealed interface ProtocolMessage {
         val enabled: Boolean,
         val startHostTimeMs: Long = 0L,
         val intervalMs: Long = 1000L
+    ) : ProtocolMessage
+
+    @Serializable
+    @SerialName("stream_mode_state")
+    data class StreamModeState(
+        val mode: String,
+        val androidOnly: Boolean = true,
+        val config: LiveStreamAudioConfig? = null
+    ) : ProtocolMessage
+
+    @Serializable
+    @SerialName("start_live_stream")
+    data class StartLiveStream(
+        val config: LiveStreamAudioConfig = LiveStreamAudioConfig()
+    ) : ProtocolMessage
+
+    @Serializable
+    @SerialName("stop_live_stream")
+    data class StopLiveStream(
+        val reason: String = "Transmisión en vivo detenida"
     ) : ProtocolMessage
 }

@@ -46,6 +46,7 @@ class HostSessionService : Service() {
     private var roomName: String = "Sala AudioSync"
     private var peerCount: Int = 0
     private var isPlaying: Boolean = false
+    private var mediaProjectionEnabled: Boolean = false
 
     val isForegroundActive: Boolean
         get() = _activeState.value
@@ -86,6 +87,14 @@ class HostSessionService : Service() {
                     _mediaEvents.tryEmit(MediaControlEvent.Play)
                 }
             }
+            ACTION_ENABLE_MEDIA_PROJECTION -> {
+                mediaProjectionEnabled = true
+                startAsForeground()
+            }
+            ACTION_DISABLE_MEDIA_PROJECTION -> {
+                mediaProjectionEnabled = false
+                startAsForeground()
+            }
             else -> {
                 intent?.getStringExtra(EXTRA_ROOM_NAME)?.takeIf { it.isNotBlank() }?.let {
                     roomName = it
@@ -107,6 +116,7 @@ class HostSessionService : Service() {
     }
 
     fun stopForegroundService() {
+        mediaProjectionEnabled = false
         _activeState.value = false
         releaseLocks()
         mediaSession?.isActive = false
@@ -115,6 +125,7 @@ class HostSessionService : Service() {
     }
 
     override fun onDestroy() {
+        mediaProjectionEnabled = false
         _activeState.value = false
         releaseLocks()
         mediaSession?.release()
@@ -125,7 +136,12 @@ class HostSessionService : Service() {
     private fun startAsForeground() {
         val notification = buildNotification()
         val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            if (mediaProjectionEnabled) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
         } else {
             0
         }
@@ -264,6 +280,8 @@ class HostSessionService : Service() {
         const val ACTION_STOP = "com.audiosync.app.action.STOP_HOST"
         const val ACTION_STOP_FROM_NOTIFICATION = "com.audiosync.app.action.STOP_HOST_FROM_NOTIFICATION"
         const val ACTION_TOGGLE_PLAYBACK = "com.audiosync.app.action.TOGGLE_PLAYBACK"
+        const val ACTION_ENABLE_MEDIA_PROJECTION = "com.audiosync.app.action.ENABLE_MEDIA_PROJECTION"
+        const val ACTION_DISABLE_MEDIA_PROJECTION = "com.audiosync.app.action.DISABLE_MEDIA_PROJECTION"
         const val EXTRA_ROOM_NAME = "extra_room_name"
         const val EXTRA_PEER_COUNT = "extra_peer_count"
 
@@ -278,6 +296,18 @@ class HostSessionService : Service() {
                 action = ACTION_START
                 putExtra(EXTRA_ROOM_NAME, roomName)
                 putExtra(EXTRA_PEER_COUNT, peerCount)
+            }
+        }
+
+        fun enableMediaProjectionIntent(context: Context): Intent {
+            return Intent(context, HostSessionService::class.java).apply {
+                action = ACTION_ENABLE_MEDIA_PROJECTION
+            }
+        }
+
+        fun disableMediaProjectionIntent(context: Context): Intent {
+            return Intent(context, HostSessionService::class.java).apply {
+                action = ACTION_DISABLE_MEDIA_PROJECTION
             }
         }
 

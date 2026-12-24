@@ -1,7 +1,9 @@
 package com.audiosync.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -84,6 +86,12 @@ class MainActivity : ComponentActivity() {
                 if (uri != null) {
                     viewModel.onHostTrackPicked(uri)
                 }
+            }
+
+            val mediaProjectionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                viewModel.startHostLiveStream(result.resultCode, result.data)
             }
 
             // Manage NFC foreground HCE priority vs Client Reader Mode by screen & lifecycle
@@ -182,6 +190,24 @@ class MainActivity : ComponentActivity() {
                                 onSeek = { pos -> viewModel.seekHost(pos) },
                                 onKickPeer = { id -> viewModel.kickPeer(id) },
                                 onCloseSession = { viewModel.stopAllSessions() },
+                                hostTransportMode = uiState.hostTransportMode,
+                                capturableApps = uiState.capturableApps,
+                                selectedCaptureApp = uiState.selectedCaptureApp,
+                                isLiveStreaming = uiState.isLiveStreaming,
+                                liveCaptureSignalState = uiState.liveCaptureSignalState,
+                                liveStreamError = uiState.liveStreamError,
+                                onSelectTransportMode = { mode -> viewModel.selectHostTransportMode(mode) },
+                                onSelectCaptureApp = { app -> viewModel.selectCaptureApp(app) },
+                                onStartLiveStream = {
+                                    val pm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                                    val intent = pm?.createScreenCaptureIntent()
+                                    if (intent != null) {
+                                        mediaProjectionLauncher.launch(intent)
+                                    } else {
+                                        viewModel.onHostLiveStreamPermissionDenied()
+                                    }
+                                },
+                                onStopLiveStream = { viewModel.stopHostLiveStream() },
                                 mixerContent = {
                                     CalibrationMixerPanel(
                                         hostOffsetMs = uiState.hostOffsetMs,
@@ -244,6 +270,9 @@ class MainActivity : ComponentActivity() {
                                 peers = uiState.peers,
                                 onAdjustOffset = { off -> viewModel.adjustOffsetFromClient(off) },
                                 onDisconnect = { viewModel.stopAllSessions() },
+                                liveStreamActive = uiState.clientLiveStreamActive,
+                                liveStreamConfig = uiState.clientLiveStreamConfig,
+                                liveTelemetry = uiState.clientLiveTelemetry,
                                 modifier = contentModifier
                             )
                         }
