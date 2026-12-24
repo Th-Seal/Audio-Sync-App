@@ -3,17 +3,26 @@ package com.audiosync.app.server
 import com.audiosync.app.protocol.CalibrationMode
 import com.audiosync.app.protocol.ClientType
 import com.audiosync.app.protocol.ConnectionStatus
+import com.audiosync.app.protocol.LiveStreamAudioConfig
 import com.audiosync.app.protocol.PeerState
 import com.audiosync.app.protocol.ProtocolJson
 import com.audiosync.app.protocol.ProtocolMessage
 import com.audiosync.app.protocol.TrackMeta
+import com.audiosync.app.transport.TransportKind
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.close
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
@@ -27,6 +36,9 @@ class HostSessionManager(
 ) {
     private val peerMap = ConcurrentHashMap<String, PeerState>()
     private val sockets = ConcurrentHashMap<String, WebSocketSession>()
+    private val binaryQueues = ConcurrentHashMap<String, Channel<ByteArray>>()
+    private val binarySendJobs = ConcurrentHashMap<String, Job>()
+    private val binaryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val broadcastMutex = Mutex()
 
     private val _peers = MutableStateFlow<List<PeerState>>(emptyList())
@@ -43,6 +55,12 @@ class HostSessionManager(
 
     private val _hostOffsetMs = MutableStateFlow(0)
     val hostOffsetMs: StateFlow<Int> = _hostOffsetMs.asStateFlow()
+
+    private val _liveStreamActive = MutableStateFlow(false)
+    val liveStreamActive: StateFlow<Boolean> = _liveStreamActive.asStateFlow()
+
+    private val _liveStreamConfig = MutableStateFlow<LiveStreamAudioConfig?>(null)
+    val liveStreamConfig: StateFlow<LiveStreamAudioConfig?> = _liveStreamConfig.asStateFlow()
 
     var currentTrackDownloadPath: String? = null
         private set
@@ -69,6 +87,22 @@ class HostSessionManager(
         )
         sockets[deviceId] = session
         peerMap[deviceId] = peer
+        cleanupBinaryQueue(deviceId)
+        if (clientType == ClientType.ANDROID) {
+            val queue = Channel<ByteArray>(
+                capacity = BINARY_QUEUE_CAPACITY,
+                onBufferOverflow = BufferOverflow.DROP_OLDEST
+            )
+            binaryQueues[deviceId] = queue
+            binarySendJobs[deviceId] = binaryScope.launch {
+                for (frameBytes in queue) {
+                    val result = runCatching { session.send(Frame.Binary(true, frameBytes)) }
+                    if (result.isFailure) {
+                        break
+                    }
+                }
+            }
+        }
         publishRosterSnapshot()
 
         val welcome = ProtocolMessage.WelcomeResponse(
@@ -79,7 +113,9 @@ class HostSessionManager(
             currentTrack = _currentTrack.value,
             peers = _peers.value,
             activeSoloDeviceId = _activeSoloDeviceId.value,
-            testPulseEnabled = _testPulseEnabled.value
+            testPulseEnabled = _testPulseEnabled.value,
+            liveStreamActive = _liveStreamActive.value,
+            liveStreamConfig = _liveStreamConfig.value
         )
         broadcast(ProtocolMessage.PeerRosterUpdated(_peers.value), excludeDeviceId = deviceId)
         return welcome
@@ -90,6 +126,7 @@ class HostSessionManager(
         if (session != null && existingSocket !== session) {
             return
         }
+        cleanupBinaryQueue(deviceId)
         sockets.remove(deviceId)
         peerMap.remove(deviceId)
         if (_activeSoloDeviceId.value == deviceId) {
@@ -215,8 +252,59 @@ class HostSessionManager(
         }
     }
 
+    suspend fun startLiveStream(config: LiveStreamAudioConfig) {
+        _liveStreamActive.value = true
+        _liveStreamConfig.value = config
+        broadcast(
+            ProtocolMessage.StreamModeState(
+                mode = TransportKind.CHUNKED_STREAM.name,
+                androidOnly = true,
+                config = config
+            )
+        )
+        broadcast(ProtocolMessage.StartLiveStream(config))
+    }
+
+    suspend fun stopLiveStream(reason: String = "Transmisión en vivo detenida") {
+        val wasActive = _liveStreamActive.value
+        _liveStreamActive.value = false
+        _liveStreamConfig.value = null
+        if (wasActive) {
+            broadcast(ProtocolMessage.StopLiveStream(reason))
+            broadcast(
+                ProtocolMessage.StreamModeState(
+                    mode = TransportKind.PREBUFFERED_FILE.name,
+                    androidOnly = false,
+                    config = null
+                )
+            )
+        }
+    }
+
+    fun broadcastAudioFrame(frameBytes: ByteArray): Int {
+        var delivered = 0
+        for ((deviceId, queue) in binaryQueues.entries) {
+            val peer = peerMap[deviceId] ?: continue
+            if (peer.clientType != ClientType.ANDROID) continue
+            if (queue.trySend(frameBytes).isSuccess) {
+                delivered++
+            }
+        }
+        return delivered
+    }
+
+    private fun cleanupBinaryQueue(deviceId: String) {
+        binaryQueues.remove(deviceId)?.close()
+        binarySendJobs.remove(deviceId)?.cancel()
+    }
+
     suspend fun closeSession(reason: String = "El Host cerró la sala") {
+        _liveStreamActive.value = false
+        _liveStreamConfig.value = null
         broadcast(ProtocolMessage.SessionClosed(reason))
+        for (id in binaryQueues.keys.toList()) {
+            cleanupBinaryQueue(id)
+        }
         for ((_, session) in sockets.entries) {
             runCatching { session.close(CloseReason(CloseReason.Codes.GOING_AWAY, reason)) }
         }
@@ -233,5 +321,6 @@ class HostSessionManager(
         const val HOST_DEVICE_ID = "host"
         const val MIN_OFFSET_MS = -500
         const val MAX_OFFSET_MS = 500
+        const val BINARY_QUEUE_CAPACITY = 8
     }
 }

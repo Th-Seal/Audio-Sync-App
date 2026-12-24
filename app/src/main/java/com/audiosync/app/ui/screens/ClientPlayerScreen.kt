@@ -21,7 +21,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.audiosync.app.audio.LiveStreamClientTelemetry
 import com.audiosync.app.clock.ClockSyncStatus
+import com.audiosync.app.protocol.LiveStreamAudioConfig
 import com.audiosync.app.protocol.PeerState
 import com.audiosync.app.protocol.TrackMeta
 import com.audiosync.app.transport.TransportState
@@ -41,7 +43,10 @@ fun ClientPlayerScreen(
     peers: List<PeerState>,
     onAdjustOffset: (Int) -> Unit,
     onDisconnect: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveStreamActive: Boolean = false,
+    liveStreamConfig: LiveStreamAudioConfig? = null,
+    liveTelemetry: LiveStreamClientTelemetry = LiveStreamClientTelemetry()
 ) {
     Column(
         modifier = modifier
@@ -94,19 +99,27 @@ fun ClientPlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = "Pista actual",
+                    text = if (liveStreamActive) "Streaming en vivo (Opus)" else "Pista actual",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = currentTrack?.title ?: "Esperando pista del Host...",
+                    text = if (liveStreamActive) {
+                        "Fuente: ${liveStreamConfig?.sourceAppName ?: "Audio del Host"}"
+                    } else {
+                        currentTrack?.title ?: "Esperando pista del Host..."
+                    },
                     style = MaterialTheme.typography.bodyMedium
                 )
-                val statusLabel = when (transportState) {
-                    TransportState.Idle -> "Sin audio preparado"
-                    is TransportState.Preparing -> "Pre-cargando pista..."
-                    is TransportState.Ready -> if (isPlaying) "Reproduciendo en sincronía" else "Listo (En pausa)"
-                    is TransportState.Failed -> "Error: ${transportState.reason}"
+                val statusLabel = if (liveStreamActive) {
+                    "Buffer: ${liveTelemetry.bufferedFrames} frames • Drift: ${liveTelemetry.lastDriftErrorMs} ms • Drops: ${liveTelemetry.lateDrops}"
+                } else {
+                    when (transportState) {
+                        TransportState.Idle -> "Sin audio preparado"
+                        is TransportState.Preparing -> "Pre-cargando pista..."
+                        is TransportState.Ready -> if (isPlaying) "Reproduciendo en sincronía" else "Listo (En pausa)"
+                        is TransportState.Failed -> "Error: ${transportState.reason}"
+                    }
                 }
                 Text(
                     text = statusLabel,

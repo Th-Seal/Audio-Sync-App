@@ -50,6 +50,7 @@
   let activeSoloDeviceId = null;
   let testPulseEnabled = false;
   let testPulseTimerId = null;
+  let liveStreamAndroidOnlyMode = false;
 
   // Active playback tracking
   let activeSource = null;
@@ -106,6 +107,9 @@
 
   function updateBanner() {
     const parts = [];
+    if (liveStreamAndroidOnlyMode) {
+      parts.push("Modo Streaming en vivo activo en el Host: este modo es exclusivo para clientes Android.");
+    }
     if (activeSoloDeviceId !== null) {
       parts.push(
         activeSoloDeviceId === deviceId
@@ -483,6 +487,9 @@
     };
 
     ws.onmessage = async (event) => {
+      if (typeof event.data !== "string") {
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -495,11 +502,35 @@
           updateOffsetUi(msg.restoredOffsetMs || 0);
           activeSoloDeviceId = msg.activeSoloDeviceId ?? null;
           testPulseEnabled = Boolean(msg.testPulseEnabled);
+          liveStreamAndroidOnlyMode = Boolean(msg.liveStreamActive);
           updateMasterGain();
+          updateBanner();
           renderRoster(msg.peers || []);
           if (msg.currentTrack) {
             await preloadTrack(msg.currentTrack, `/api/tracks/${encodeURIComponent(msg.currentTrack.trackId)}`);
           }
+          break;
+        case "stream_mode_state":
+          liveStreamAndroidOnlyMode = msg.mode === "CHUNKED_STREAM";
+          if (liveStreamAndroidOnlyMode) {
+            stopTrackPlayback();
+            setTrackStatus("Solo Android", "pill-warn");
+            playbackStatusEl.textContent = "El Host está en modo Streaming en vivo (solo clientes Android).";
+          }
+          updateBanner();
+          break;
+        case "start_live_stream":
+          liveStreamAndroidOnlyMode = true;
+          stopTrackPlayback();
+          setTrackStatus("Solo Android", "pill-warn");
+          playbackStatusEl.textContent = "Transmisión en vivo activa (solo clientes Android).";
+          updateBanner();
+          break;
+        case "stop_live_stream":
+          liveStreamAndroidOnlyMode = false;
+          setTrackStatus("En espera", "pill-idle");
+          playbackStatusEl.textContent = msg.reason || "Transmisión en vivo detenida.";
+          updateBanner();
           break;
         case "peer_roster":
           renderRoster(msg.peers || []);

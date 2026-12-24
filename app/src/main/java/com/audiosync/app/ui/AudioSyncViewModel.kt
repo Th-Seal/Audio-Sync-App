@@ -1,7 +1,10 @@
 package com.audiosync.app.ui
 
+import android.app.Activity
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -9,8 +12,15 @@ import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.audiosync.app.audio.AndroidInstalledAppProvider
+import com.audiosync.app.audio.CapturableApp
+import com.audiosync.app.audio.CaptureAppDiscovery
+import com.audiosync.app.audio.CaptureSignalState
 import com.audiosync.app.audio.HostAcousticCalibrator
+import com.audiosync.app.audio.HostAudioCaptureEngine
+import com.audiosync.app.audio.LiveStreamClientTelemetry
 import com.audiosync.app.audio.SyncPlaybackEngine
+import com.audiosync.app.audio.SyncStreamPlaybackEngine
 import com.audiosync.app.clock.ClockSyncStatus
 import com.audiosync.app.clock.SessionClockEngine
 import com.audiosync.app.data.DeviceOffsetRepository
@@ -23,6 +33,7 @@ import com.audiosync.app.nfc.NfcAvailabilityHelper
 import com.audiosync.app.protocol.CalibrationMode
 import com.audiosync.app.protocol.ClientType
 import com.audiosync.app.protocol.DeviceCalibrationOutcome
+import com.audiosync.app.protocol.LiveStreamAudioConfig
 import com.audiosync.app.protocol.PeerState
 import com.audiosync.app.protocol.ProtocolJson
 import com.audiosync.app.protocol.ProtocolMessage
@@ -34,8 +45,10 @@ import com.audiosync.app.server.HostSessionManager
 import com.audiosync.app.server.TrackContentProvider
 import com.audiosync.app.service.HostSessionService
 import com.audiosync.app.service.MediaControlEvent
+import com.audiosync.app.transport.ChunkedStreamTransport
 import com.audiosync.app.transport.LocalAudioFileValidator
 import com.audiosync.app.transport.PrebufferedFileTransport
+import com.audiosync.app.transport.TransportKind
 import com.audiosync.app.transport.TransportState
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -44,6 +57,7 @@ import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.close
+import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,7 +107,16 @@ data class AudioSyncUiState(
     val clientConnected: Boolean = false,
     val clientJoinError: String? = null,
     val clockStatus: ClockSyncStatus = ClockSyncStatus(),
-    val transportState: TransportState = TransportState.Idle
+    val transportState: TransportState = TransportState.Idle,
+    val hostTransportMode: TransportKind = TransportKind.PREBUFFERED_FILE,
+    val capturableApps: List<CapturableApp> = listOf(CaptureAppDiscovery.ALL_MEDIA_OPTION),
+    val selectedCaptureApp: CapturableApp = CaptureAppDiscovery.ALL_MEDIA_OPTION,
+    val isLiveStreaming: Boolean = false,
+    val liveCaptureSignalState: CaptureSignalState = CaptureSignalState.IDLE_PAUSED,
+    val liveStreamError: String? = null,
+    val clientLiveStreamActive: Boolean = false,
+    val clientLiveStreamConfig: LiveStreamAudioConfig? = null,
+    val clientLiveTelemetry: LiveStreamClientTelemetry = LiveStreamClientTelemetry()
 )
 
 class AudioSyncViewModel(application: Application) : AndroidViewModel(application) {
@@ -106,10 +129,27 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
         cacheDir = File(appContext.cacheDir, "tracks_client"),
         httpClient = httpClient
     )
+    private val chunkedStreamTransport = ChunkedStreamTransport()
+    private val captureAppDiscovery = CaptureAppDiscovery(
+        provider = AndroidInstalledAppProvider(appContext),
+        selfPackageName = appContext.packageName
+    )
     private val clockEngine = SessionClockEngine(
         localClockMs = { SystemClock.elapsedRealtimeNanos() / 1_000_000.0 }
     )
     private val playbackEngine = SyncPlaybackEngine(clockEngine)
+    private val hostAudioCaptureEngine = HostAudioCaptureEngine(
+        context = appContext,
+        masterClockMs = { (SystemClock.elapsedRealtimeNanos() / 1_000_000L) },
+        onEncodedFrame = { frameBytes ->
+            hostSessionManager?.broadcastAudioFrame(frameBytes)
+        }
+    )
+    private val streamPlaybackEngine = SyncStreamPlaybackEngine(
+        localClockMs = { SystemClock.elapsedRealtimeNanos() / 1_000_000L },
+        clockOffsetMsProvider = { _uiState.value.clockStatus.clockOffsetMs },
+        calibratedOffsetMsProvider = { _uiState.value.clientManualOffsetMs }
+    )
 
     private val hostTrackFiles = ConcurrentHashMap<String, Pair<TrackMeta, File>>()
     private var hostSessionManager: HostSessionManager? = null
@@ -118,6 +158,8 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
     private var clientWsJob: Job? = null
     private var activeClientWs: WebSocketSession? = null
     private var hostObserverJob: Job? = null
+    private var liveSignalObserverJob: Job? = null
+    private var clientTelemetryJob: Job? = null
     private val sessionTransitionMutex = Mutex()
 
     private val _uiState = MutableStateFlow(AudioSyncUiState())
@@ -290,6 +332,10 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
                         }
 
                         for (frame in incoming) {
+                            if (frame is Frame.Binary) {
+                                streamPlaybackEngine.onBinaryFrameReceived(frame.readBytes())
+                                continue
+                            }
                             if (frame !is Frame.Text) continue
                             val msg = runCatching {
                                 ProtocolJson.decodeFromString(ProtocolMessage.serializer(), frame.readText())
@@ -307,12 +353,38 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
                                             peers = msg.peers,
                                             activeSoloDeviceId = msg.activeSoloDeviceId,
                                             testPulseEnabled = msg.testPulseEnabled,
-                                            currentTrack = msg.currentTrack
+                                            currentTrack = msg.currentTrack,
+                                            clientLiveStreamActive = msg.liveStreamActive,
+                                            clientLiveStreamConfig = msg.liveStreamConfig
                                         )
                                     }
-                                    msg.currentTrack?.let { track ->
-                                        prepareClientTrack(joinInfo, track, "/api/tracks/${track.trackId}")
+                                    if (msg.liveStreamActive) {
+                                        startClientLiveStreamPlayback(msg.liveStreamConfig ?: LiveStreamAudioConfig())
+                                    } else {
+                                        msg.currentTrack?.let { track ->
+                                            prepareClientTrack(joinInfo, track, "/api/tracks/${track.trackId}")
+                                        }
                                     }
+                                }
+                                is ProtocolMessage.StreamModeState -> {
+                                    if (msg.mode == TransportKind.CHUNKED_STREAM.name) {
+                                        playbackEngine.pause()
+                                        _uiState.update {
+                                            it.copy(
+                                                clientLiveStreamActive = true,
+                                                clientLiveStreamConfig = msg.config ?: it.clientLiveStreamConfig
+                                            )
+                                        }
+                                    } else {
+                                        stopClientLiveStreamPlayback()
+                                    }
+                                }
+                                is ProtocolMessage.StartLiveStream -> {
+                                    playbackEngine.pause()
+                                    startClientLiveStreamPlayback(msg.config)
+                                }
+                                is ProtocolMessage.StopLiveStream -> {
+                                    stopClientLiveStreamPlayback()
                                 }
                                 is ProtocolMessage.PeerRosterUpdated -> {
                                     _uiState.update { it.copy(peers = msg.peers) }
@@ -610,6 +682,169 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { manager.kickPeer(deviceId) }
     }
 
+    fun selectHostTransportMode(mode: TransportKind) {
+        val current = _uiState.value.hostTransportMode
+        if (current == mode) return
+        if (mode == TransportKind.CHUNKED_STREAM) {
+            playbackEngine.pause()
+            val apps = captureAppDiscovery.discoverApps()
+            _uiState.update {
+                it.copy(
+                    hostTransportMode = TransportKind.CHUNKED_STREAM,
+                    capturableApps = apps,
+                    selectedCaptureApp = apps.firstOrNull() ?: CaptureAppDiscovery.ALL_MEDIA_OPTION,
+                    liveStreamError = null
+                )
+            }
+        } else {
+            stopHostLiveStream()
+            _uiState.update {
+                it.copy(
+                    hostTransportMode = TransportKind.PREBUFFERED_FILE,
+                    liveStreamError = null
+                )
+            }
+        }
+    }
+
+    fun selectCaptureApp(app: CapturableApp) {
+        _uiState.update { it.copy(selectedCaptureApp = app, liveStreamError = null) }
+    }
+
+    fun onHostLiveStreamPermissionDenied() {
+        _uiState.update {
+            it.copy(
+                isLiveStreaming = false,
+                liveStreamError = "Permiso de captura de audio rechazado. La sala sigue activa en modo normal."
+            )
+        }
+    }
+
+    fun startHostLiveStream(resultCode: Int, data: Intent?) {
+        val manager = hostSessionManager ?: return
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            onHostLiveStreamPermissionDenied()
+            return
+        }
+        viewModelScope.launch {
+            playbackEngine.pause()
+            runCatching {
+                ContextCompat.startForegroundService(
+                    appContext,
+                    HostSessionService.enableMediaProjectionIntent(appContext)
+                )
+            }
+            val projectionManager = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+            val projection = runCatching { projectionManager?.getMediaProjection(resultCode, data) }.getOrNull()
+            if (projection == null) {
+                _uiState.update {
+                    it.copy(
+                        isLiveStreaming = false,
+                        liveStreamError = "No se pudo obtener MediaProjection del sistema."
+                    )
+                }
+                return@launch
+            }
+            val targetApp = _uiState.value.selectedCaptureApp
+            val config = LiveStreamAudioConfig(sourceAppName = targetApp.displayName)
+            val startResult = hostAudioCaptureEngine.start(
+                mediaProjection = projection,
+                targetApp = targetApp,
+                config = config
+            )
+            if (startResult.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        isLiveStreaming = false,
+                        liveStreamError = startResult.exceptionOrNull()?.message
+                            ?: "No se pudo iniciar la captura de audio."
+                    )
+                }
+                return@launch
+            }
+            manager.startLiveStream(config)
+            liveSignalObserverJob?.cancel()
+            liveSignalObserverJob = viewModelScope.launch {
+                hostAudioCaptureEngine.signalSnapshot.collect { snapshot ->
+                    _uiState.update { it.copy(liveCaptureSignalState = snapshot.state) }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    hostTransportMode = TransportKind.CHUNKED_STREAM,
+                    isLiveStreaming = true,
+                    liveStreamError = null
+                )
+            }
+        }
+    }
+
+    fun stopHostLiveStream() {
+        liveSignalObserverJob?.cancel()
+        liveSignalObserverJob = null
+        hostAudioCaptureEngine.stop()
+        runCatching {
+            if (HostSessionService.activeState.value) {
+                appContext.startService(HostSessionService.disableMediaProjectionIntent(appContext))
+            }
+        }
+        val manager = hostSessionManager
+        viewModelScope.launch {
+            manager?.stopLiveStream()
+        }
+        _uiState.update {
+            it.copy(
+                isLiveStreaming = false,
+                liveCaptureSignalState = CaptureSignalState.IDLE_PAUSED
+            )
+        }
+    }
+
+    private fun startClientLiveStreamPlayback(config: LiveStreamAudioConfig) {
+        viewModelScope.launch {
+            chunkedStreamTransport.prepare(
+                track = TrackMeta(
+                    trackId = "live-stream",
+                    title = "Streaming en vivo (${config.sourceAppName})",
+                    mimeType = "audio/opus",
+                    durationMs = 0L,
+                    sizeBytes = 0L,
+                    sampleRateHz = config.sampleRateHz
+                ),
+                downloadUrl = ""
+            )
+            streamPlaybackEngine.start(config)
+            clientTelemetryJob?.cancel()
+            clientTelemetryJob = viewModelScope.launch {
+                streamPlaybackEngine.telemetry.collect { telemetry ->
+                    _uiState.update { it.copy(clientLiveTelemetry = telemetry) }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    clientLiveStreamActive = true,
+                    clientLiveStreamConfig = config,
+                    isPlaying = true
+                )
+            }
+        }
+    }
+
+    private fun stopClientLiveStreamPlayback() {
+        clientTelemetryJob?.cancel()
+        clientTelemetryJob = null
+        streamPlaybackEngine.stop()
+        viewModelScope.launch { chunkedStreamTransport.release() }
+        _uiState.update {
+            it.copy(
+                clientLiveStreamActive = false,
+                clientLiveStreamConfig = null,
+                clientLiveTelemetry = LiveStreamClientTelemetry(),
+                isPlaying = false
+            )
+        }
+    }
+
     fun stopAllSessions() {
         viewModelScope.launch {
             sessionTransitionMutex.withLock {
@@ -621,8 +856,14 @@ class AudioSyncViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun tearDownSessionsLocked(stopHostService: Boolean) {
         hostObserverJob?.cancel()
         hostObserverJob = null
+        liveSignalObserverJob?.cancel()
+        liveSignalObserverJob = null
+        clientTelemetryJob?.cancel()
+        clientTelemetryJob = null
         clientWsJob?.cancel()
         clientWsJob = null
+        hostAudioCaptureEngine.stop()
+        streamPlaybackEngine.stop()
         ActiveSessionUriHolder.currentJoinUri = null
         runCatching { roomDiscovery.stopAdvertising() }
         runCatching { roomDiscovery.stopDiscovery() }

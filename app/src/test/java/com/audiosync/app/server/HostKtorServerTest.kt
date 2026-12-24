@@ -2,6 +2,8 @@ package com.audiosync.app.server
 
 import com.audiosync.app.protocol.ClientType
 import com.audiosync.app.protocol.ConnectionStatus
+import com.audiosync.app.protocol.LiveAudioFrameCodec
+import com.audiosync.app.protocol.LiveStreamAudioConfig
 import com.audiosync.app.protocol.ProtocolJson
 import com.audiosync.app.protocol.ProtocolMessage
 import com.audiosync.app.protocol.TrackMeta
@@ -15,10 +17,15 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.testing.testApplication
 import io.ktor.websocket.Frame
+import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -151,5 +158,100 @@ class HostKtorServerTest {
             assertEquals(-14, echoMsg.offsetMs)
             assertEquals("peer-a" to -14, savedDeviceOffset)
         }
+    }
+
+    @Test
+    fun `live stream broadcasts binary Opus frames only to Android peers and notifies Web peers of mode`() = testApplication {
+        val manager = HostSessionManager(sessionToken = "LIVE123", roomName = "Sala Live")
+        val trackProvider = object : TrackContentProvider {
+            override fun getTrackMeta(trackId: String): TrackMeta? = null
+        }
+
+        application {
+            configureAudioSyncModule(manager, trackProvider, sampleAssets())
+        }
+
+        val androidClient = createClient { install(WebSockets) }
+        val webClient = createClient { install(WebSockets) }
+        val encodedFrame = LiveAudioFrameCodec.encode(
+            seq = 7,
+            targetMasterTimeMs = 123_456L,
+            opusPayload = byteArrayOf(10, 20, 30, 40)
+        )
+
+        var webReceivedBinary = false
+        var webSawChunkedMode = false
+        var androidDecodedSeq = -1
+
+        coroutineScope {
+            val webJob = async {
+                webClient.webSocket("/ws?token=LIVE123") {
+                    send(
+                        Frame.Text(
+                            ProtocolJson.encodeToString(
+                                ProtocolMessage.serializer(),
+                                ProtocolMessage.HelloRequest("web-1", "Navegador", ClientType.WEB)
+                            )
+                        )
+                    )
+                    withTimeout(3_000) {
+                        while (!webSawChunkedMode) {
+                            when (val frame = incoming.receive()) {
+                                is Frame.Binary -> webReceivedBinary = true
+                                is Frame.Text -> {
+                                    val msg = ProtocolJson.decodeFromString(
+                                        ProtocolMessage.serializer(),
+                                        frame.readText()
+                                    )
+                                    if (msg is ProtocolMessage.StreamModeState && msg.mode == "CHUNKED_STREAM") {
+                                        webSawChunkedMode = true
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+
+            val androidJob = async {
+                androidClient.webSocket("/ws?token=LIVE123") {
+                    send(
+                        Frame.Text(
+                            ProtocolJson.encodeToString(
+                                ProtocolMessage.serializer(),
+                                ProtocolMessage.HelloRequest("and-1", "Pixel", ClientType.ANDROID)
+                            )
+                        )
+                    )
+                    withTimeout(3_000) {
+                        while (androidDecodedSeq < 0) {
+                            val frame = incoming.receive()
+                            if (frame is Frame.Binary) {
+                                val decoded = LiveAudioFrameCodec.decode(frame.readBytes())
+                                assertNotNull(decoded)
+                                androidDecodedSeq = decoded!!.seq
+                            }
+                        }
+                    }
+                }
+            }
+
+            withTimeout(3_000) {
+                while (manager.peers.value.size < 2) {
+                    delay(20)
+                }
+            }
+
+            manager.startLiveStream(LiveStreamAudioConfig(sourceAppName = "Spotify"))
+            val delivered = manager.broadcastAudioFrame(encodedFrame)
+            assertEquals(1, delivered)
+
+            androidJob.await()
+            webJob.await()
+        }
+        assertEquals(7, androidDecodedSeq)
+        assertTrue(webSawChunkedMode)
+        assertTrue(!webReceivedBinary)
     }
 }
