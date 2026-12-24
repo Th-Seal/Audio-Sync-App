@@ -1,0 +1,3 @@
+{
+  "install": "set -eu; SDK_DIR=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}\"; SDKMANAGER=\"$(command -v sdkmanager 2>/dev/null || echo \"$SDK_DIR/cmdline-tools/latest/bin/sdkmanager\")\"; if [ -d \"$SDK_DIR\" ] && [ -x \"$SDKMANAGER\" ] && { [ ! -d \"$SDK_DIR/platforms/android-35\" ] || [ ! -d \"$SDK_DIR/build-tools/35.0.0\" ]; }; then (yes || true) | \"$SDKMANAGER\" --sdk_root=\"$SDK_DIR\" --licenses >/dev/null 2>&1; \"$SDKMANAGER\" --sdk_root=\"$SDK_DIR\" \"platforms;android-35\" \"build-tools;35.0.0\"; fi; if ! command -v openspec >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then npm install -g @fission-ai/openspec --no-audit --no-fund; fi; sh ./gradlew --no-daemon compileDebugUnitTestKotlin"
+}
